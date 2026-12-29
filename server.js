@@ -854,27 +854,155 @@ app.delete("/api/admin/expenses/:id", adminOnly, async (req, res) => {
 });
 
 // RECORD SALE
-app.post("/api/sales", limiter, async (req, res) => {
-  const {
-    product_id,
-    quantity
-  } = req.body;
+app.post("/api/expenses", limiter, async (req, res) => {
+  try {
+    const {
+      description,
+      category,
+      amount
+    } = req.body;
 
-  const productId = Number(product_id);
-  const qty = Number(quantity);
+    const value = Number(amount);
 
-  if (
-    !Number.isInteger(productId) ||
-    productId < 1 ||
-    !Number.isInteger(qty) ||
-    qty < 1 ||
-    qty > 100000
-  ) {
-    return res.status(400).json({
-      error: "Invalid sale details."
+    if (
+      typeof description !== "string" ||
+      !description.trim() ||
+      description.length > 160 ||
+      !Number.isFinite(value) ||
+      value <= 0 ||
+      value > 100000000000
+    ) {
+      return res.status(400).json({
+        error: "Invalid expense details."
+      });
+    }
+
+    await pool.query(
+      `INSERT INTO expenses
+       (description, category, amount)
+       VALUES ($1,$2,$3)`,
+      [
+        description.trim(),
+        String(category || "Other").slice(0, 100),
+        value
+      ]
+    );
+
+    res.json({
+      success: true,
+      message: "Expense recorded successfully."
+    });
+
+  } catch (error) {
+    console.error("Expense error:", error);
+
+    res.status(500).json({
+      error: "Unable to record expense."
     });
   }
+});
 
-  let client;
+// ADMIN SALES HISTORY
+app.get("/api/admin/sales", adminOnly, async (req, res) => {
+  try {
+    const result = await pool.query(
+      "SELECT * FROM sales ORDER BY created_at DESC"
+    );
 
-  t
+    res.json(result.rows);
+
+  } catch (error) {
+    console.error("Sales history error:", error);
+
+    res.status(500).json({
+      error: "Unable to load sales history."
+    });
+  }
+});
+
+// ADMIN EXPENSE HISTORY
+app.get("/api/admin/expenses", adminOnly, async (req, res) => {
+  try {
+    const result = await pool.query(
+      "SELECT * FROM expenses ORDER BY created_at DESC"
+    );
+
+    res.json(result.rows);
+
+  } catch (error) {
+    console.error("Expense history error:", error);
+
+    res.status(500).json({
+      error: "Unable to load expense history."
+    });
+  }
+});
+
+// ADMIN FINANCIAL SUMMARY
+app.get("/api/admin/summary", adminOnly, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT
+        COALESCE(
+          (SELECT SUM(total_amount) FROM sales), 0
+        ) AS revenue,
+
+        COALESCE(
+          (SELECT SUM(cost_total) FROM sales), 0
+        ) AS cost,
+
+        COALESCE(
+          (SELECT SUM(amount) FROM expenses), 0
+        ) AS expenses,
+
+        COALESCE(
+          (SELECT SUM(stock_quantity) FROM products), 0
+        ) AS stock,
+
+        (SELECT COUNT(*) FROM products) AS product_count,
+
+        (SELECT COUNT(*) FROM sales) AS sales_count
+    `);
+
+    const data = result.rows[0];
+
+    const gross =
+      Number(data.revenue) - Number(data.cost);
+
+    res.json({
+      ...data,
+      gross_profit: gross,
+      net_profit: gross - Number(data.expenses)
+    });
+
+  } catch (error) {
+    console.error("Financial summary error:", error);
+
+    res.status(500).json({
+      error: "Unable to load financial summary."
+    });
+  }
+});
+
+// WEBSITE FILES
+app.use(express.static(path.join(__dirname, "public")));
+
+app.get("*", (req, res) => {
+  res.sendFile(
+    path.join(__dirname, "public", "index.html")
+  );
+});
+
+// START SERVER
+const PORT = process.env.PORT || 3000;
+
+setup()
+  .then(() => {
+    app.listen(PORT, () => {
+      console.log("IN@IR BUSINESS ENTERPRISES is running.");
+    });
+  })
+  .catch(error => {
+    console.error("Server startup failed:", error);
+    process.exit(1);
+  });
