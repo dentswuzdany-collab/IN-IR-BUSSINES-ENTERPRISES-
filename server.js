@@ -680,6 +680,120 @@ app.get("/api/admin/attendance", adminOnly, async (req, res) => {
   }
 });
 
+// RECORD SALE - STAFF SALES TRANSACTION
+// Saves the sale, calculates profit and deducts stock.
+// All database changes are protected by one transaction.
+
+app.post("/api/sales", limiter, async (req, res) => {
+  const productId = Number(req.body.product_id);
+  const quantity = Number(req.body.quantity);
+
+  if (
+    !Number.isSafeInteger(productId) ||
+    productId < 1 ||
+    !Number.isSafeInteger(quantity) ||
+    quantity < 1
+  ) {
+    return res.status(400).json({
+      error: "Select a valid product and enter a valid quantity."
+    });
+  }
+
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+
+    // Lock product to prevent simultaneous sales
+    const productResult = await client.query(
+      `SELECT id, name, cost_price, selling_price, stock_quantity
+       FROM products
+       WHERE id = $1
+       FOR UPDATE`,
+      [productId]
+    );
+
+    if (!productResult.rowCount) {
+      await client.query("ROLLBACK");
+
+      return res.status(404).json({
+        error: "Selected product was not found."
+      });
+    }
+
+    const product = productResult.rows[0];
+
+    // Check available stock
+    if (Number(product.stock_quantity) < quantity) {
+      await client.query("ROLLBACK");
+
+      return res.status(400).json({
+        error: `Insufficient stock. Available quantity: ${product.stock_quantity}.`
+      });
+    }
+
+    const sellingPrice = Number(product.selling_price);
+    const costPrice = Number(product.cost_price);
+
+    const totalAmount = sellingPrice * quantity;
+    const costTotal = costPrice * quantity;
+
+    // Save sale record
+    const saleResult = await client.query(
+      `INSERT INTO sales (
+        product_id,
+        product_name,
+        quantity,
+        unit_price,
+        unit_cost,
+        total_amount,
+        cost_total
+      )
+      VALUES ($1,$2,$3,$4,$5,$6,$7)
+      RETURNING *`,
+      [
+        product.id,
+        product.name,
+        quantity,
+        sellingPrice,
+        costPrice,
+        totalAmount,
+        costTotal
+      ]
+    );
+
+    // Deduct sold quantity from inventory
+    await client.query(
+      `UPDATE products
+       SET stock_quantity = stock_quantity - $1
+       WHERE id = $2`,
+      [quantity, productId]
+    );
+
+    // Commit both operations
+    await client.query("COMMIT");
+
+    res.status(201).json({
+      success: true,
+      message: "Sale recorded successfully.",
+      sale: saleResult.rows[0]
+    });
+
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+
+    console.error("Record sale error:", error);
+
+    res.status(500).json({
+      error: "Unable to record sale. Please try again."
+    });
+
+  } finally {
+    client.release();
+  }
+});
+
+
 // DELETE SALE AND RESTORE ITS STOCK
 // Both operations are inside one transaction.
 // If either operation fails, neither is saved.
