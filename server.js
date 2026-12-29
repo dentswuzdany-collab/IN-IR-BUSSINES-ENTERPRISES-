@@ -1,4 +1,3 @@
-
 const express = require("express");
 const { Pool } = require("pg");
 const bcrypt = require("bcryptjs");
@@ -11,20 +10,15 @@ const app = express();
 app.set("trust proxy", 1);
 app.use(express.json({ limit: "20kb" }));
 
-// NEON DATABASE CONNECTION
+// DATABASE CONNECTION
 const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
   ssl: { rejectUnauthorized: false }
 });
 
-// ADMINISTRATOR CONFIGURATION
+// ENVIRONMENT CONFIGURATION
 const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD;
 const SECRET = process.env.SESSION_SECRET;
-
-// Generate a bcrypt hash from the Render environment password.
-const PASSWORD_HASH_PROMISE = ADMIN_PASSWORD
-  ? bcrypt.hash(ADMIN_PASSWORD, 12)
-  : null;
 
 if (!process.env.DATABASE_URL || !ADMIN_PASSWORD || !SECRET) {
   throw new Error(
@@ -32,7 +26,7 @@ if (!process.env.DATABASE_URL || !ADMIN_PASSWORD || !SECRET) {
   );
 }
 
-// SIGN ADMINISTRATOR SESSION
+// SIGN ADMIN SESSION
 function sign(value) {
   return crypto
     .createHmac("sha256", SECRET)
@@ -40,7 +34,7 @@ function sign(value) {
     .digest("hex");
 }
 
-// VERIFY ADMINISTRATOR SESSION
+// READ ADMIN SESSION
 function getAdminSession(req) {
   const cookieHeader = req.headers.cookie || "";
 
@@ -82,14 +76,41 @@ function getAdminSession(req) {
   }
 }
 
-function adminOnly(req, res, next) {
-  if (!getAdminSession(req)) {
-    return res.status(401).json({
-      error: "Administrator login required."
+// ADMIN ACCESS CONTROL
+async function adminOnly(req, res, next) {
+  try {
+    const session = getAdminSession(req);
+
+    if (!session) {
+      return res.status(401).json({
+        error: "Administrator login required."
+      });
+    }
+
+    const result = await pool.query(
+      "SELECT updated_at FROM admin_settings WHERE id=1"
+    );
+
+    const version = result.rowCount
+      ? new Date(result.rows[0].updated_at).getTime()
+      : 0;
+
+    if (session.authVersion !== version) {
+      return res.status(401).json({
+        error: "Your session has expired. Please log in again."
+      });
+    }
+
+    req.adminSession = session;
+    next();
+
+  } catch (error) {
+    console.error("Admin authorization error:", error);
+
+    res.status(500).json({
+      error: "Unable to verify administrator access."
     });
   }
-
-  next();
 }
 
 // RATE LIMITING
@@ -109,6 +130,8 @@ const loginLimiter = rateLimit({
 
 // DATABASE SETUP
 async function setup() {
+
+  // EXISTING BUSINESS TABLES
   await pool.query(`
     CREATE TABLE IF NOT EXISTS products (
       id SERIAL PRIMARY KEY,
@@ -142,6 +165,45 @@ async function setup() {
     );
   `);
 
+  // ADMINISTRATOR AND ATTENDANCE TABLES
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS admin_settings (
+      id INTEGER PRIMARY KEY CHECK (id=1),
+      password_hash TEXT NOT NULL,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    );
+
+    CREATE TABLE IF NOT EXISTS attendance (
+      id BIGSERIAL PRIMARY KEY,
+      full_name VARCHAR(160) NOT NULL,
+      phone VARCHAR(40) NOT NULL,
+      phone_normalized VARCHAR(20) NOT NULL,
+      attendance_date DATE NOT NULL,
+      check_in_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      CONSTRAINT attendance_one_checkin_per_phone_day
+        UNIQUE (phone_normalized, attendance_date)
+    );
+
+    CREATE INDEX IF NOT EXISTS attendance_date_idx
+      ON attendance (attendance_date DESC, check_in_at DESC);
+  `);
+
+  // CREATE ADMIN ACCOUNT ONLY IF IT DOES NOT ALREADY EXIST
+  const adminRow = await pool.query(
+    "SELECT id FROM admin_settings WHERE id=1"
+  );
+
+  if (!adminRow.rowCount) {
+    const hash = await bcrypt.hash(ADMIN_PASSWORD, 12);
+
+    await pool.query(
+      `INSERT INTO admin_settings (id, password_hash)
+       VALUES (1, $1)
+       ON CONFLICT (id) DO NOTHING`,
+      [hash]
+    );
+  }
+
   console.log("IN@IR database connected.");
 }
 
@@ -157,11 +219,17 @@ app.post("/api/login", loginLimiter, async (req, res) => {
       });
     }
 
-    const passwordHash = await PASSWORD_HASH_PROMISE;
+    const adminRow = await pool.query(
+      "SELECT password_hash, updated_at FROM admin_settings WHERE id=1"
+    );
+
+    if (!adminRow.rowCount) {
+      throw new Error("Administrator account is not configured.");
+    }
 
     const valid = await bcrypt.compare(
       req.body.password,
-      passwordHash
+      adminRow.rows[0].password_hash
     );
 
     if (!valid) {
@@ -173,6 +241,9 @@ app.post("/api/login", loginLimiter, async (req, res) => {
     const payload = Buffer.from(
       JSON.stringify({
         admin: true,
+        authVersion: new Date(
+          adminRow.rows[0].updated_at
+        ).getTime(),
         exp: Date.now() + 8 * 60 * 60 * 1000
       })
     ).toString("base64url");
@@ -186,14 +257,81 @@ app.post("/api/login", loginLimiter, async (req, res) => {
 
     res.json({ success: true });
 
-  } catch (e) {
-    console.error("Login error:", e);
+  } catch (error) {
+    console.error("Login error:", error);
 
     res.status(500).json({
       error: "Login failed."
     });
   }
 });
+
+// CHANGE ADMINISTRATOR PASSWORD
+app.post(
+  "/api/admin/change-password",
+  adminOnly,
+  async (req, res) => {
+    try {
+      const {
+        currentPassword,
+        newPassword
+      } = req.body || {};
+
+      if (
+        typeof currentPassword !== "string" ||
+        typeof newPassword !== "string" ||
+        newPassword.length < 10 ||
+        newPassword.length > 200
+      ) {
+        return res.status(400).json({
+          error: "New password must contain at least 10 characters."
+        });
+      }
+
+      const row = await pool.query(
+        "SELECT password_hash FROM admin_settings WHERE id=1"
+      );
+
+      const valid = row.rowCount &&
+        await bcrypt.compare(
+          currentPassword,
+          row.rows[0].password_hash
+        );
+
+      if (!valid) {
+        return res.status(401).json({
+          error: "Current password is incorrect."
+        });
+      }
+
+      const hash = await bcrypt.hash(newPassword, 12);
+
+      await pool.query(
+        `UPDATE admin_settings
+         SET password_hash=$1, updated_at=NOW()
+         WHERE id=1`,
+        [hash]
+      );
+
+      res.setHeader(
+        "Set-Cookie",
+        "inair_admin=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
+      );
+
+      res.json({
+        success: true,
+        message: "Password changed successfully. Log in again with your new password."
+      });
+
+    } catch (error) {
+      console.error("Password change error:", error);
+
+      res.status(500).json({
+        error: "Unable to change administrator password."
+      });
+    }
+  }
+);
 
 // ADMIN LOGOUT
 app.post("/api/logout", (req, res) => {
@@ -215,7 +353,7 @@ app.get("/api/session", (req, res) => {
 // PUBLIC PRODUCT LIST
 app.get("/api/products", async (req, res) => {
   try {
-    const r = await pool.query(`
+    const result = await pool.query(`
       SELECT
         id,
         name,
@@ -226,10 +364,10 @@ app.get("/api/products", async (req, res) => {
       ORDER BY name
     `);
 
-    res.json(r.rows);
+    res.json(result.rows);
 
-  } catch (e) {
-    console.error("Products error:", e);
+  } catch (error) {
+    console.error("Products error:", error);
 
     res.status(500).json({
       error: "Unable to load products."
@@ -240,14 +378,14 @@ app.get("/api/products", async (req, res) => {
 // ADMIN INVENTORY
 app.get("/api/admin/products", adminOnly, async (req, res) => {
   try {
-    const r = await pool.query(
+    const result = await pool.query(
       "SELECT * FROM products ORDER BY name"
     );
 
-    res.json(r.rows);
+    res.json(result.rows);
 
-  } catch (e) {
-    console.error("Inventory error:", e);
+  } catch (error) {
+    console.error("Inventory error:", error);
 
     res.status(500).json({
       error: "Unable to load inventory."
@@ -285,7 +423,7 @@ app.post("/api/admin/products", adminOnly, async (req, res) => {
       });
     }
 
-    const r = await pool.query(
+    const result = await pool.query(
       `INSERT INTO products
        (name, category, cost_price, selling_price,
         stock_quantity, low_stock_level)
@@ -301,10 +439,10 @@ app.post("/api/admin/products", adminOnly, async (req, res) => {
       ]
     );
 
-    res.json(r.rows[0]);
+    res.json(result.rows[0]);
 
-  } catch (e) {
-    console.error("Add product error:", e);
+  } catch (error) {
+    console.error("Add product error:", error);
 
     res.status(500).json({
       error: "Unable to add product."
@@ -346,7 +484,7 @@ app.put("/api/admin/products/:id", adminOnly, async (req, res) => {
       });
     }
 
-    const r = await pool.query(
+    const result = await pool.query(
       `UPDATE products
        SET name=$1,
            category=$2,
@@ -367,16 +505,16 @@ app.put("/api/admin/products/:id", adminOnly, async (req, res) => {
       ]
     );
 
-    if (!r.rowCount) {
+    if (!result.rowCount) {
       return res.status(404).json({
         error: "Product not found."
       });
     }
 
-    res.json(r.rows[0]);
+    res.json(result.rows[0]);
 
-  } catch (e) {
-    console.error("Edit product error:", e);
+  } catch (error) {
+    console.error("Edit product error:", error);
 
     res.status(500).json({
       error: "Unable to update product."
@@ -384,9 +522,343 @@ app.put("/api/admin/products/:id", adminOnly, async (req, res) => {
   }
 });
 
-// RECORD SALE - STAFF ACCESS
+// DELETE PRODUCT WITHOUT DELETING ITS SALES HISTORY
+app.delete("/api/admin/products/:id", adminOnly, async (req, res) => {
+  const id = Number(req.params.id);
+
+  if (!Number.isInteger(id) || id < 1) {
+    return res.status(400).json({
+      error: "Invalid product ID."
+    });
+  }
+
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+
+    const found = await client.query(
+      "SELECT id FROM products WHERE id=$1 FOR UPDATE",
+      [id]
+    );
+
+    if (!found.rowCount) {
+      await client.query("ROLLBACK");
+
+      return res.status(404).json({
+        error: "Product not found."
+      });
+    }
+
+    await client.query(
+      "UPDATE sales SET product_id=NULL WHERE product_id=$1",
+      [id]
+    );
+
+    await client.query(
+      "DELETE FROM products WHERE id=$1",
+      [id]
+    );
+
+    await client.query("COMMIT");
+
+    res.json({
+      success: true,
+      message: "Product deleted. Past sales remain in the history."
+    });
+
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+
+    console.error("Delete product error:", error);
+
+    res.status(500).json({
+      error: "Unable to delete product."
+    });
+
+  } finally {
+    client.release();
+  }
+});
+
+// STAFF DAILY SELF-CHECK-IN
+// Each staff member enters their own name and phone number.
+// One phone number can check in only once per Kampala calendar day.
+app.post("/api/attendance", limiter, async (req, res) => {
+  try {
+    const fullName =
+      typeof req.body.full_name === "string"
+        ? req.body.full_name.trim().replace(/\s+/g, " ")
+        : "";
+
+    const phoneInput =
+      typeof req.body.phone === "string"
+        ? req.body.phone.trim()
+        : "";
+
+    const phoneNormalized = phoneInput.replace(/[^0-9]/g, "");
+
+    if (fullName.length < 2 || fullName.length > 160) {
+      return res.status(400).json({
+        error: "Enter your full name (at least 2 characters)."
+      });
+    }
+
+    if (
+      phoneNormalized.length < 7 ||
+      phoneNormalized.length > 15
+    ) {
+      return res.status(400).json({
+        error: "Enter a valid phone number with 7 to 15 digits."
+      });
+    }
+
+    const result = await pool.query(
+      `INSERT INTO attendance
+       (full_name, phone, phone_normalized, attendance_date)
+       VALUES (
+         $1,
+         $2,
+         $3,
+         (NOW() AT TIME ZONE 'Africa/Kampala')::date
+       )
+       ON CONFLICT (phone_normalized, attendance_date)
+       DO NOTHING
+       RETURNING id, full_name, phone, attendance_date, check_in_at`,
+      [
+        fullName,
+        phoneInput,
+        phoneNormalized
+      ]
+    );
+
+    if (!result.rowCount) {
+      return res.status(409).json({
+        error: "Attendance has already been recorded for this phone number today."
+      });
+    }
+
+    res.status(201).json({
+      success: true,
+      message: "Your attendance has been recorded successfully. Thank you.",
+      attendance: result.rows[0]
+    });
+
+  } catch (error) {
+    console.error("Staff attendance error:", error);
+
+    res.status(500).json({
+      error: "Unable to record attendance right now. Please try again."
+    });
+  }
+});
+
+// ADMIN VIEW OF STAFF ATTENDANCE
+// The administrator can view records but cannot enrol staff or submit attendance for them.
+app.get("/api/admin/attendance", adminOnly, async (req, res) => {
+  try {
+    const result = await pool.query(`
+      SELECT
+        id,
+        full_name,
+        phone,
+        attendance_date,
+        check_in_at
+      FROM attendance
+      ORDER BY attendance_date DESC, check_in_at DESC
+      LIMIT 1000
+    `);
+
+    res.json(result.rows);
+
+  } catch (error) {
+    console.error("Attendance history error:", error);
+
+    res.status(500).json({
+      error: "Unable to load attendance records."
+    });
+  }
+});
+
+// DELETE SALE AND RESTORE ITS STOCK
+// Both operations are inside one transaction.
+// If either operation fails, neither is saved.
+app.delete("/api/admin/sales/:id", adminOnly, async (req, res) => {
+  const id = Number(req.params.id);
+
+  if (!Number.isSafeInteger(id) || id < 1) {
+    return res.status(400).json({
+      error: "Invalid sale record ID."
+    });
+  }
+
+  const client = await pool.connect();
+
+  try {
+    await client.query("BEGIN");
+
+    const saleResult = await client.query(
+      `SELECT id, product_id, quantity
+       FROM sales
+       WHERE id=$1
+       FOR UPDATE`,
+      [id]
+    );
+
+    if (!saleResult.rowCount) {
+      await client.query("ROLLBACK");
+
+      return res.status(404).json({
+        error: "This sale record no longer exists. Refresh the sales list."
+      });
+    }
+
+    const sale = saleResult.rows[0];
+
+    if (sale.product_id !== null) {
+      const stockResult = await client.query(
+        `UPDATE products
+         SET stock_quantity = stock_quantity + $1
+         WHERE id = $2
+         RETURNING id`,
+        [
+          Number(sale.quantity),
+          sale.product_id
+        ]
+      );
+
+      if (!stockResult.rowCount) {
+        throw new Error(
+          "The linked product was not found. The sale was not deleted so stock can be checked safely."
+        );
+      }
+    }
+
+    await client.query(
+      "DELETE FROM sales WHERE id=$1",
+      [id]
+    );
+
+    await client.query("COMMIT");
+
+    res.json({
+      success: true,
+      message: "Sale deleted successfully and the sold quantity has been returned to stock."
+    });
+
+  } catch (error) {
+    await client.query("ROLLBACK").catch(() => {});
+
+    console.error("Delete sale error:", error);
+
+    res.status(500).json({
+      error: error.message ||
+        "Unable to delete this sale. No changes were saved."
+    });
+
+  } finally {
+    client.release();
+  }
+});
+
+// EDIT EXPENSE
+app.put("/api/admin/expenses/:id", adminOnly, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+
+    const {
+      description,
+      category,
+      amount
+    } = req.body || {};
+
+    if (
+      !Number.isInteger(id) ||
+      id < 1 ||
+      typeof description !== "string" ||
+      !description.trim() ||
+      !Number.isFinite(Number(amount)) ||
+      Number(amount) <= 0
+    ) {
+      return res.status(400).json({
+        error: "Invalid expense details."
+      });
+    }
+
+    const result = await pool.query(
+      `UPDATE expenses
+       SET description=$1,
+           category=$2,
+           amount=$3
+       WHERE id=$4
+       RETURNING *`,
+      [
+        description.trim().slice(0, 160),
+        String(category || "Other").slice(0, 100),
+        Number(amount),
+        id
+      ]
+    );
+
+    if (!result.rowCount) {
+      return res.status(404).json({
+        error: "Expense not found."
+      });
+    }
+
+    res.json(result.rows[0]);
+
+  } catch (error) {
+    console.error("Edit expense error:", error);
+
+    res.status(500).json({
+      error: "Unable to update expense."
+    });
+  }
+});
+
+// DELETE EXPENSE
+app.delete("/api/admin/expenses/:id", adminOnly, async (req, res) => {
+  try {
+    const id = Number(req.params.id);
+
+    if (!Number.isInteger(id) || id < 1) {
+      return res.status(400).json({
+        error: "Invalid expense ID."
+      });
+    }
+
+    const result = await pool.query(
+      "DELETE FROM expenses WHERE id=$1",
+      [id]
+    );
+
+    if (!result.rowCount) {
+      return res.status(404).json({
+        error: "Expense not found."
+      });
+    }
+
+    res.json({
+      success: true,
+      message: "Expense deleted."
+    });
+
+  } catch (error) {
+    console.error("Delete expense error:", error);
+
+    res.status(500).json({
+      error: "Unable to delete expense."
+    });
+  }
+});
+
+// RECORD SALE
 app.post("/api/sales", limiter, async (req, res) => {
-  const { product_id, quantity } = req.body;
+  const {
+    product_id,
+    quantity
+  } = req.body;
 
   const productId = Number(product_id);
   const qty = Number(quantity);
@@ -405,223 +877,4 @@ app.post("/api/sales", limiter, async (req, res) => {
 
   let client;
 
-  try {
-    client = await pool.connect();
-
-    await client.query("BEGIN");
-
-    const p = await client.query(
-      "SELECT * FROM products WHERE id=$1 FOR UPDATE",
-      [productId]
-    );
-
-    if (!p.rowCount) {
-      throw new Error("Product not found.");
-    }
-
-    const product = p.rows[0];
-
-    if (Number(product.stock_quantity) < qty) {
-      throw new Error(
-        "Insufficient stock. Available: " +
-        product.stock_quantity
-      );
-    }
-
-    const total = Number(product.selling_price) * qty;
-    const cost = Number(product.cost_price) * qty;
-
-    await client.query(
-      `UPDATE products
-       SET stock_quantity = stock_quantity - $1
-       WHERE id = $2`,
-      [qty, productId]
-    );
-
-    await client.query(
-      `INSERT INTO sales
-       (product_id, product_name, quantity, unit_price,
-        unit_cost, total_amount, cost_total)
-       VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-      [
-        productId,
-        product.name,
-        qty,
-        product.selling_price,
-        product.cost_price,
-        total,
-        cost
-      ]
-    );
-
-    await client.query("COMMIT");
-
-    res.json({
-      success: true,
-      message: "Sale recorded successfully."
-    });
-
-  } catch (e) {
-    if (client) {
-      await client.query("ROLLBACK").catch(() => {});
-    }
-
-    console.error("Sale error:", e);
-
-    res.status(400).json({
-      error: e.message
-    });
-
-  } finally {
-    if (client) client.release();
-  }
-});
-
-// RECORD EXPENSE - STAFF ACCESS
-app.post("/api/expenses", limiter, async (req, res) => {
-  try {
-    const { description, category, amount } = req.body;
-
-    const value = Number(amount);
-
-    if (
-      typeof description !== "string" ||
-      !description.trim() ||
-      description.length > 160 ||
-      !Number.isFinite(value) ||
-      value <= 0 ||
-      value > 100000000000
-    ) {
-      return res.status(400).json({
-        error: "Invalid expense details."
-      });
-    }
-
-    await pool.query(
-      `INSERT INTO expenses
-       (description, category, amount)
-       VALUES ($1,$2,$3)`,
-      [
-        description.trim(),
-        String(category || "Other").slice(0, 100),
-        value
-      ]
-    );
-
-    res.json({
-      success: true,
-      message: "Expense recorded successfully."
-    });
-
-  } catch (e) {
-    console.error("Expense error:", e);
-
-    res.status(500).json({
-      error: "Unable to record expense."
-    });
-  }
-});
-
-// ADMIN SALES HISTORY
-app.get("/api/admin/sales", adminOnly, async (req, res) => {
-  try {
-    const r = await pool.query(
-      "SELECT * FROM sales ORDER BY created_at DESC"
-    );
-
-    res.json(r.rows);
-
-  } catch (e) {
-    console.error("Sales history error:", e);
-
-    res.status(500).json({
-      error: "Unable to load sales history."
-    });
-  }
-});
-
-// ADMIN EXPENSE HISTORY
-app.get("/api/admin/expenses", adminOnly, async (req, res) => {
-  try {
-    const r = await pool.query(
-      "SELECT * FROM expenses ORDER BY created_at DESC"
-    );
-
-    res.json(r.rows);
-
-  } catch (e) {
-    console.error("Expense history error:", e);
-
-    res.status(500).json({
-      error: "Unable to load expense history."
-    });
-  }
-});
-
-// ADMIN FINANCIAL REPORT
-app.get("/api/admin/summary", adminOnly, async (req, res) => {
-  try {
-    const r = await pool.query(`
-      SELECT
-        COALESCE(
-          (SELECT SUM(total_amount) FROM sales), 0
-        ) AS revenue,
-
-        COALESCE(
-          (SELECT SUM(cost_total) FROM sales), 0
-        ) AS cost,
-
-        COALESCE(
-          (SELECT SUM(amount) FROM expenses), 0
-        ) AS expenses,
-
-        COALESCE(
-          (SELECT SUM(stock_quantity) FROM products), 0
-        ) AS stock,
-
-        (SELECT COUNT(*) FROM products) AS product_count,
-
-        (SELECT COUNT(*) FROM sales) AS sales_count
-    `);
-
-    const d = r.rows[0];
-
-    const gross = Number(d.revenue) - Number(d.cost);
-
-    res.json({
-      ...d,
-      gross_profit: gross,
-      net_profit: gross - Number(d.expenses)
-    });
-
-  } catch (e) {
-    console.error("Financial summary error:", e);
-
-    res.status(500).json({
-      error: "Unable to load financial summary."
-    });
-  }
-});
-
-// WEBSITE FILES
-app.use(express.static(path.join(__dirname, "public")));
-
-app.get("*", (req, res) => {
-  res.sendFile(
-    path.join(__dirname, "public", "index.html")
-  );
-});
-
-// START SERVER
-const PORT = process.env.PORT || 3000;
-
-setup()
-  .then(() => {
-    app.listen(PORT, () => {
-      console.log("IN@IR BUSINESS ENTERPRISES is running.");
-    });
-  })
-  .catch(e => {
-    console.error("Server startup failed:", e);
-    process.exit(1);
-  });
+  t
